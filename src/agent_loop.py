@@ -467,6 +467,26 @@ _API_HOSTS = frozenset([
 ])
 _MCP_KEYWORDS = frozenset(["browse", "browser", "website", "calendar", "event", "email",
                            "gmail", "screenshot", "navigate", "click", "miniflux", "rss", "feed"])
+
+# Detect a concrete web link in a user message: explicit scheme, www., or a
+# bare host.tld(/path). web_fetch accepts a bare domain, so the bare-host form
+# is matched too — but only with a TLD allow-list so version strings ("v1.2"),
+# filenames ("main.py") and the like don't trip it. Used to guarantee the
+# fetch tools are offered when the user names a URL (see the tool-RAG step).
+_URL_IN_TEXT_RE = re.compile(
+    r"""(?ix)
+    (?: https?:// | www\. )\S+              # explicit scheme or www.
+    | \b[\w-]+(?:\.[\w-]+)*\.
+        (?:com|org|net|io|dev|ai|app|co|gov|edu|gg|sh|me|xyz|info|us|uk|ca)
+        (?: [/?#]\S* )?                     # optional path/query/fragment
+        \b
+    """,
+)
+
+
+def _query_has_url(text: str) -> bool:
+    """True when `text` names a concrete URL or bare domain worth fetching."""
+    return bool(text) and bool(_URL_IN_TEXT_RE.search(text))
 _ADMIN_SCHEMA_NAMES = frozenset([
     "manage_session", "manage_skills", "manage_tasks",
     "manage_endpoints", "manage_mcp", "manage_webhooks", "manage_tokens",
@@ -1445,6 +1465,20 @@ async def stream_agent_loop(
     # or what keywords were in the latest user message.
     if _relevant_tools is not None and active_document is not None:
         _relevant_tools.update({"edit_document", "update_document", "suggest_document"})
+
+    # If the user named a concrete URL/domain, guarantee the fetch tools are
+    # offered. Semantic tool-RAG keys on task wording and routinely omits
+    # web_fetch/web_search for "diagnose my repo at <url>"-style prompts,
+    # leaving the model no way to reach the link — so it (correctly) declines
+    # with "I can't access that". This matters most for small local models on
+    # the fenced-block path, where the only signal that a tool exists is the
+    # system-prompt listing. (_relevant_tools is None means "all tools", so the
+    # fetch tools are already available and no augmentation is needed.)
+    if _relevant_tools is not None and _query_has_url(_retrieval_query):
+        _url_tools = {"web_fetch", "web_search"} - (disabled_tools or set())
+        if _url_tools - _relevant_tools:
+            _relevant_tools = set(_relevant_tools) | _url_tools
+            logger.info(f"[tool-rag] URL in query — ensured {sorted(_url_tools)} available")
 
     prep_timings["tool_selection"] = time.time() - _t1
 
