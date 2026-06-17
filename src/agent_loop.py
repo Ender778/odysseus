@@ -14,7 +14,7 @@ import time
 import logging
 from typing import AsyncGenerator, List, Dict, Optional, Set
 
-from src.llm_core import stream_llm, stream_llm_with_fallback, _is_ollama_native_url
+from src.llm_core import stream_llm, stream_llm_with_fallback, _is_ollama_native_url, _is_ollama_endpoint
 from src.model_context import estimate_tokens
 from src.settings import get_setting
 from src.prompt_security import untrusted_context_message
@@ -467,6 +467,26 @@ _API_HOSTS = frozenset([
 ])
 _MCP_KEYWORDS = frozenset(["browse", "browser", "website", "calendar", "event", "email",
                            "gmail", "screenshot", "navigate", "click", "miniflux", "rss", "feed"])
+
+# Detect a concrete web link in a user message: explicit scheme, www., or a
+# bare host.tld(/path). web_fetch accepts a bare domain, so the bare-host form
+# is matched too — but only with a TLD allow-list so version strings ("v1.2"),
+# filenames ("main.py") and the like don't trip it. Used to guarantee the
+# fetch tools are offered when the user names a URL (see the tool-RAG step).
+_URL_IN_TEXT_RE = re.compile(
+    r"""(?ix)
+    (?: https?:// | www\. )\S+              # explicit scheme or www.
+    | \b[\w-]+(?:\.[\w-]+)*\.
+        (?:com|org|net|io|dev|ai|app|co|gov|edu|gg|sh|me|xyz|info|us|uk|ca)
+        (?: [/?#]\S* )?                     # optional path/query/fragment
+        \b
+    """,
+)
+
+
+def _query_has_url(text: str) -> bool:
+    """True when `text` names a concrete URL or bare domain worth fetching."""
+    return bool(text) and bool(_URL_IN_TEXT_RE.search(text))
 _ADMIN_SCHEMA_NAMES = frozenset([
     "manage_session", "manage_skills", "manage_tasks",
     "manage_endpoints", "manage_mcp", "manage_webhooks", "manage_tokens",
@@ -1446,6 +1466,20 @@ async def stream_agent_loop(
     if _relevant_tools is not None and active_document is not None:
         _relevant_tools.update({"edit_document", "update_document", "suggest_document"})
 
+    # If the user named a concrete URL/domain, guarantee the fetch tools are
+    # offered. Semantic tool-RAG keys on task wording and routinely omits
+    # web_fetch/web_search for "diagnose my repo at <url>"-style prompts,
+    # leaving the model no way to reach the link — so it (correctly) declines
+    # with "I can't access that". This matters most for small local models on
+    # the fenced-block path, where the only signal that a tool exists is the
+    # system-prompt listing. (_relevant_tools is None means "all tools", so the
+    # fetch tools are already available and no augmentation is needed.)
+    if _relevant_tools is not None and _query_has_url(_retrieval_query):
+        _url_tools = {"web_fetch", "web_search"} - (disabled_tools or set())
+        if _url_tools - _relevant_tools:
+            _relevant_tools = set(_relevant_tools) | _url_tools
+            logger.info(f"[tool-rag] URL in query — ensured {sorted(_url_tools)} available")
+
     prep_timings["tool_selection"] = time.time() - _t1
 
     _t2 = time.time()
@@ -1494,18 +1528,22 @@ async def stream_agent_loop(
     _model_no_tools = any(kw in _model_lc for kw in (
         "deepseek-r1",
     ))
-    # Native Ollama endpoints (/api/chat) handle tool schemas differently from
-    # the OpenAI-compat path. Models like gemma4, qwen3.5, ministral respond to
-    # tool schemas by emitting a single native tool_call token then stopping,
-    # rather than writing a fenced block — the agent loop sees 1 token and no
+    # Ollama endpoints handle tool schemas differently from cloud APIs. Models
+    # like gemma4, qwen3.5, ministral respond to native tool schemas by emitting a
+    # single tool_call token then stopping (or an empty completion over /v1),
+    # rather than writing a fenced block — the agent loop sees no content and no
     # recognised tool, so the round terminates immediately (issue #1567).
+    # This holds whether the server is reached via its native /api/chat URL or its
+    # OpenAI-compatible /v1 URL, so gate on _is_ollama_endpoint (port 11434 / any
+    # path), not just the strict /api form — otherwise a /v1-registered Ollama
+    # slips past this guard and the "gemma"/"qwen" keyword below flips tools on.
     # Unless the endpoint is explicitly marked supports_tools=True by the user
-    # (via the endpoint settings toggle), treat Ollama-native as text-only so
-    # the fenced-block path is used instead of native function calling.
-    _is_ollama_native = _is_ollama_native_url(endpoint_url or "")
+    # (via the endpoint settings toggle), treat Ollama as text-only so the
+    # fenced-block path is used instead of native function calling.
+    _is_ollama = _is_ollama_endpoint(endpoint_url or "")
     if _endpoint_supports is True:
         _is_api_model = True
-    elif _endpoint_supports is False or _model_no_tools or _is_ollama_native:
+    elif _endpoint_supports is False or _model_no_tools or _is_ollama:
         _is_api_model = False
     else:
         _is_api_model = any(h in endpoint_url for h in _API_HOSTS) or _model_supports_tools

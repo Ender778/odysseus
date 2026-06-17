@@ -170,6 +170,31 @@ def _is_ollama_native_url(url: str) -> bool:
     return local_ollama_host and (path == "/api" or path.startswith("/api/"))
 
 
+def _is_ollama_endpoint(url: str) -> bool:
+    """Return True for any Ollama endpoint — native (/api) OR OpenAI-compat (/v1).
+
+    Path-agnostic relative to :func:`_is_ollama_native_url` so an Ollama server
+    registered with its OpenAI-compatible ``/v1`` URL still counts. Used by the
+    agent loop's tool-support gate (#1567): models like gemma choke on native
+    function-calling regardless of whether they're reached via ``/api/chat`` or
+    ``/v1/chat/completions``, so both must take the text-only (fenced tool-block)
+    path. Do NOT use this for provider detection or payload building — a ``/v1``
+    URL must still route through the OpenAI-compat path, which is why
+    :func:`_is_ollama_native_url` stays strict.
+
+    Keyed on Ollama's signature port 11434 (or Ollama Cloud), NOT on "any
+    localhost": a local vLLM / LM Studio / llama.cpp server on another port does
+    support native tools and must not be forced onto the text-only path.
+    """
+    try:
+        parsed = urlparse(url or "")
+    except Exception:
+        return False
+    if _host_match(url, "ollama.com"):
+        return True
+    return parsed.port == 11434
+
+
 def _ollama_api_root(url: str) -> str:
     """Return a native Ollama API root such as https://ollama.com/api."""
     url = (url or "").strip().rstrip("/")
